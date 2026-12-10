@@ -46,7 +46,7 @@ class _HomeScreenState extends State<HomeScreen> {
         _isScanning = true;
       });
       final decoder = NcmDecoder.instance;
-      final filePaths = await decoder.scanNcmFiles(savedInput);
+      final filePaths = await decoder.scanAudioFiles(savedInput);
       setState(() {
         _files = filePaths.map((p) => NcmFile.fromPath(p)).toList();
         _isScanning = false;
@@ -92,7 +92,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
                 final inputCard = _buildDirectoryCard(
                   title: '输入目录',
-                  subtitle: _inputDir ?? '请选择包含 NCM 文件的文件夹',
+                  subtitle: _inputDir ?? '请选择包含 NCM 或可播放音频的文件夹',
                   icon: Icons.folder_open,
                   onTap: (_isProcessing || _isScanning) ? null : _selectInputDirectory,
                   color: theme.colorScheme.primaryContainer,
@@ -100,7 +100,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
                 final outputCard = _buildDirectoryCard(
                   title: '输出目录',
-                  subtitle: _outputDir ?? '请选择解密后文件的保存位置',
+                  subtitle: _outputDir ?? '请选择转换和移动音频的目标文件夹',
                   icon: Icons.folder_copy,
                   onTap: (_isProcessing || _isScanning) ? null : _selectOutputDirectory,
                   color: theme.colorScheme.secondaryContainer,
@@ -156,7 +156,7 @@ class _HomeScreenState extends State<HomeScreen> {
               label: Text(
                 _isProcessing
                     ? '正在处理...'
-                    : '开始解密${_files.isNotEmpty ? " (${_files.length})" : ""}',
+                    : '转换 NCM 并移动音频${_files.isNotEmpty ? " (${_files.length})" : ""}',
               ),
               style: FilledButton.styleFrom(
                 padding: const EdgeInsets.symmetric(vertical: 16),
@@ -223,7 +223,7 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
               const SizedBox(height: 16),
               Text(
-                '选择输入目录后\n将在此显示 NCM 文件列表',
+                '选择输入目录后\n将在此显示待转换的 NCM 和待移动的音频',
                 textAlign: TextAlign.center,
                 style: TextStyle(color: Theme.of(context).colorScheme.outline),
               ),
@@ -316,7 +316,7 @@ class _HomeScreenState extends State<HomeScreen> {
     }
 
     final result = await FilePicker.platform.getDirectoryPath(
-      dialogTitle: '选择包含 NCM 文件的文件夹',
+      dialogTitle: '选择包含 NCM 或可播放音频的文件夹',
     );
 
     if (result != null) {
@@ -325,13 +325,14 @@ class _HomeScreenState extends State<HomeScreen> {
         _files = [];
         _completed = 0;
         _failed = 0;
+        _skipped = 0;
         _isScanning = true;
       });
       await SettingsService.instance.setInputDir(result);
 
       // 扫描目录
       final decoder = NcmDecoder.instance;
-      final filePaths = await decoder.scanNcmFiles(result);
+      final filePaths = await decoder.scanAudioFiles(result);
 
       setState(() {
         _files = filePaths.map((p) => NcmFile.fromPath(p)).toList();
@@ -339,13 +340,15 @@ class _HomeScreenState extends State<HomeScreen> {
       });
 
       if (_files.isEmpty) {
-        _showSnackBar('该目录中没有找到 NCM 文件');
+        _showSnackBar('该目录中没有找到 NCM 或支持的音频文件');
       }
     }
   }
 
   /// 请求存储权限
   Future<bool> _requestStoragePermission() async {
+    if (!Platform.isAndroid) return true;
+
     // Android 11+ (API 30+) 需要 MANAGE_EXTERNAL_STORAGE 权限
     if (await Permission.manageExternalStorage.isGranted) {
       return true;
@@ -416,11 +419,6 @@ class _HomeScreenState extends State<HomeScreen> {
       _completed = 0;
       _failed = 0;
       _skipped = 0;
-      for (var file in _files) {
-        file.status = NcmFileStatus.pending;
-        file.errorMessage = null;
-        file.outputPath = null;
-      }
     });
 
     // 开始计时
@@ -432,13 +430,15 @@ class _HomeScreenState extends State<HomeScreen> {
       inputDir: _inputDir!,
       outputDir: _outputDir!,
       concurrency: SettingsService.instance.threadCount,
+      onScan: (paths) => setState(() {
+        _files = paths.map(NcmFile.fromPath).toList();
+      }),
       onFileComplete: (result) {
         // 更新文件状态
         final index = _files.indexWhere((f) => f.path == result.inputPath);
         if (index >= 0) {
-          final isSkipped = result.errorMessage == '已跳过（输出文件已存在）';
           setState(() {
-            if (isSkipped) {
+            if (result.skipped) {
               _files[index].status = NcmFileStatus.skipped;
             } else {
               _files[index].status = result.success
@@ -484,14 +484,15 @@ class _HomeScreenState extends State<HomeScreen> {
 
   /// 显示解密完成对话框
   void _showCompletionDialog(int elapsedSeconds) {
-    bool deleteSourceFiles = false;
+    final settings = SettingsService.instance;
+    bool deleteSourceFiles = settings.deleteSuccessfulNcm;
 
     showDialog(
       context: context,
       barrierDismissible: false,
       builder: (context) => StatefulBuilder(
         builder: (context, setDialogState) => AlertDialog(
-          title: const Text('转换完成'),
+          title: const Text('处理完成'),
           content: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -500,10 +501,11 @@ class _HomeScreenState extends State<HomeScreen> {
               const SizedBox(height: 16),
               CheckboxListTile(
                 value: deleteSourceFiles,
-                onChanged: (value) {
+                onChanged: (value) async {
                   setDialogState(() {
                     deleteSourceFiles = value ?? false;
                   });
+                  await settings.setDeleteSuccessfulNcm(deleteSourceFiles);
                 },
                 title: const Text('删除转换成功的 .ncm 文件'),
                 controlAffinity: ListTileControlAffinity.leading,
@@ -549,7 +551,8 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _deleteSuccessfulSourceFiles() async {
     int deletedCount = 0;
     for (final file in _files) {
-      if (file.status == NcmFileStatus.success) {
+      if (file.status == NcmFileStatus.success &&
+          file.path.toLowerCase().endsWith('.ncm')) {
         try {
           final sourceFile = File(file.path);
           if (await sourceFile.exists()) {

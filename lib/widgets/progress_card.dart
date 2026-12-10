@@ -20,7 +20,7 @@ class ProgressCard extends StatelessWidget {
     this.isProcessing = false,
   });
 
-  double get progress => total > 0 ? (completed + failed) / total : 0;
+  double get progress => total > 0 ? (completed + failed + skipped) / total : 0;
 
   @override
   Widget build(BuildContext context) {

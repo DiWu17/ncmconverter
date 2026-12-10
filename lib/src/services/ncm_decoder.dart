@@ -20,7 +20,16 @@ class DecodeResult {
     required this.outputPath,
     required this.success,
     this.errorMessage,
+    this.skipped = false,
   });
+
+  DecodeResult.skipped(this.inputPath)
+    : outputPath = '',
+      success = false,
+      errorMessage = '已跳过（输出文件已存在）',
+      skipped = true;
+
+  final bool skipped;
 
   /// 从 DecodeTaskResult 转换
   factory DecodeResult.fromTaskResult(DecodeTaskResult result) {
@@ -58,8 +67,8 @@ class BatchDecodeProgress {
     this.currentFile,
   });
 
-  double get progress => total > 0 ? (completed + failed) / total : 0;
-  bool get isComplete => completed + failed >= total;
+  double get progress => total > 0 ? (completed + failed + skipped) / total : 0;
+  bool get isComplete => completed + failed + skipped >= total;
 }
 
 /// NCM 解密器
@@ -128,64 +137,80 @@ class NcmDecoder {
     }
   }
 
-  /// 扫描目录中的所有 NCM 文件
-  Future<List<String>> scanNcmFiles(String directoryPath) async {
-    final dir = Directory(directoryPath);
+  static const _playableExtensions = {
+    'mp3',
+    'flac',
+    'wav',
+    'm4a',
+    'aac',
+    'ogg',
+    'opus',
+    'wma',
+    'aif',
+    'aiff',
+    'alac',
+    'ape',
+    'm4b',
+    'oga',
+  };
 
-    // 检查目录是否存在
-    bool exists;
-    try {
-      exists = await dir.exists();
-      debugPrint('[NCM扫描] 目录存在检查: $directoryPath -> $exists');
-    } catch (e) {
-      debugPrint('[NCM扫描] 检查目录存在时出错: $e');
-      return [];
-    }
-
-    if (!exists) {
-      debugPrint('[NCM扫描] 目录不存在: $directoryPath');
-      return [];
-    }
-
+  /// 扫描输入目录第一层的 NCM 和可直接移动的音频文件。
+  Future<List<String>> scanAudioFiles(String directoryPath) async {
     final files = <String>[];
     try {
-      // 使用 listSync 同步列出文件，在某些情况下更稳定
-      final entities = dir.listSync(recursive: false);
-      debugPrint('[NCM扫描] 找到 ${entities.length} 个文件/文件夹');
-
-      for (final entity in entities) {
-        debugPrint('[NCM扫描] 检查: ${entity.path}');
-        if (entity is File) {
-          final path = entity.path.toLowerCase();
-          if (path.endsWith('.ncm')) {
-            files.add(entity.path);
-            debugPrint('[NCM扫描] 添加 NCM 文件: ${entity.path}');
-          }
+      await for (final entry in Directory(
+        directoryPath,
+      ).list(followLinks: false)) {
+        if (entry is! File) continue;
+        final name = entry.uri.pathSegments.last;
+        final dot = name.lastIndexOf('.');
+        if (dot < 0) continue;
+        final extension = name.substring(dot + 1).toLowerCase();
+        if (extension == 'ncm' || _playableExtensions.contains(extension)) {
+          files.add(entry.path);
         }
       }
-    } catch (e) {
-      debugPrint('[NCM扫描] 列出目录内容时出错: $e');
-
-      // 尝试使用异步方法作为备选
-      try {
-        await for (final entity in dir.list(recursive: false)) {
-          if (entity is File) {
-            final path = entity.path.toLowerCase();
-            if (path.endsWith('.ncm')) {
-              files.add(entity.path);
-            }
-          }
-        }
-      } catch (e2) {
-        debugPrint('[NCM扫描] 异步列出也失败: $e2');
-      }
+    } on FileSystemException catch (e) {
+      debugPrint('[扫描目录] $e');
     }
-
-    debugPrint('[NCM扫描] 总共找到 ${files.length} 个 NCM 文件');
     return files;
   }
 
-  /// 批量解密目录中的所有 NCM 文件
+  Future<DecodeResult> _moveAudio(String inputPath, String outputDir) async {
+    final source = File(inputPath);
+    final name = source.uri.pathSegments.last;
+    final target = File('$outputDir${Platform.pathSeparator}$name');
+    if (await FileSystemEntity.type(target.path, followLinks: false) !=
+        FileSystemEntityType.notFound) {
+      return DecodeResult.skipped(inputPath);
+    }
+
+    // 独占目标文件名，避免在检查与移动之间覆盖同名文件。
+    try {
+      await target.create(exclusive: true);
+    } on PathExistsException {
+      return DecodeResult.skipped(inputPath);
+    }
+    try {
+      await source.rename(target.path);
+    } on FileSystemException {
+      // 跨卷时无法直接重命名，复制成功后才移除源文件。
+      try {
+        await source.copy(target.path);
+      } catch (_) {
+        if (await target.exists()) await target.delete();
+        rethrow;
+      }
+      await source.delete();
+    }
+    return DecodeResult(
+      inputPath: inputPath,
+      outputPath: target.path,
+      success: true,
+    );
+  }
+
+  /// 批量解密 NCM 文件并移动可播放音频。
   /// 返回一个 Stream，可以监听进度和结果
   /// [concurrency] 参数指定并行解密的数量，默认为1（顺序执行）
   /// [bufferSize] 缓冲区大小（字节），默认从设置读取
@@ -196,10 +221,11 @@ class NcmDecoder {
     int concurrency = 1,
     int? bufferSize,
     int? flushInterval,
+    void Function(List<String>)? onScan,
     void Function(DecodeResult)? onFileComplete,
   }) async* {
-    // 扫描所有 NCM 文件
-    final allFiles = await scanNcmFiles(inputDir);
+    final allFiles = await scanAudioFiles(inputDir);
+    onScan?.call(allFiles);
 
     if (allFiles.isEmpty) {
       yield BatchDecodeProgress(total: 0, completed: 0, failed: 0);
@@ -208,8 +234,13 @@ class NcmDecoder {
 
     // 过滤已转换的文件（检查输出目录是否已存在 .mp3 或 .flac）
     final files = <String>[];
+    final playableFiles = <String>[];
     final skippedFiles = <String>[];
     for (final filePath in allFiles) {
+      if (!filePath.toLowerCase().endsWith('.ncm')) {
+        playableFiles.add(filePath);
+        continue;
+      }
       final fileName = filePath.split(RegExp(r'[/\\]')).last;
       final baseName = fileName.replaceAll(
         RegExp(r'\.ncm$', caseSensitive: false),
@@ -228,29 +259,27 @@ class NcmDecoder {
       }
     }
 
-    final skippedCount = skippedFiles.length;
+    var skippedCount = skippedFiles.length;
     if (skippedCount > 0) {
       debugPrint('[解密服务] 跳过 $skippedCount 个已转换文件');
     }
 
     // 通知调用方哪些文件被跳过
     for (final skippedPath in skippedFiles) {
-      onFileComplete?.call(
-        DecodeResult(
-          inputPath: skippedPath,
-          outputPath: '',
-          success: false,
-          errorMessage: '已跳过（输出文件已存在）',
-        ),
-      );
+      onFileComplete?.call(DecodeResult.skipped(skippedPath));
     }
 
-    final total = files.length;
+    final total = allFiles.length;
     var completed = 0;
     var failed = 0;
 
-    if (total == 0) {
-      yield BatchDecodeProgress(total: 0, completed: 0, failed: 0, skipped: skippedCount);
+    if (skippedCount == total) {
+      yield BatchDecodeProgress(
+        total: total,
+        completed: 0,
+        failed: 0,
+        skipped: skippedCount,
+      );
       return;
     }
 
@@ -274,78 +303,81 @@ class NcmDecoder {
     );
 
     // 预热 Isolate 池
-    if (_usePool) {
-      await warmUp(effectiveConcurrency);
+    if (_usePool && files.isNotEmpty) {
+      await warmUp(effectiveConcurrency.clamp(1, files.length));
     }
 
     // 使用 StreamController 来汇报进度
     final progressController = StreamController<BatchDecodeProgress>();
 
-    // 当前正在处理的文件名
-    String? currentFileName;
-
-    // 并行处理逻辑
-    () async {
-      // 创建任务队列
-      final futures = <Future<void>>[];
-      var fileIndex = 0;
-
-      // 处理单个文件的函数
-      Future<void> processOne() async {
-        while (fileIndex < files.length) {
-          final idx = fileIndex++;
-          final filePath = files[idx];
-          final fileName = filePath.split(Platform.pathSeparator).last;
-
-          currentFileName = fileName;
+    Future<void> processBatch(
+      List<String> paths,
+      Future<DecodeResult> Function(String) process,
+    ) async {
+      var next = 0;
+      Future<void> worker() async {
+        while (next < paths.length) {
+          final path = paths[next++];
           progressController.add(
             BatchDecodeProgress(
               total: total,
               completed: completed,
               failed: failed,
               skipped: skippedCount,
-              currentFile: currentFileName,
+              currentFile: File(path).uri.pathSegments.last,
             ),
           );
-
+          DecodeResult result;
           try {
-            final result = await decodeFile(
-              filePath,
-              outputDir,
-              bufferSize: effectiveBufferSize,
-              flushInterval: effectiveFlushInterval,
-            );
-            if (result.success) {
-              completed++;
-            } else {
-              failed++;
-            }
-            onFileComplete?.call(result);
+            result = await process(path);
           } catch (e) {
-            failed++;
-            onFileComplete?.call(
-              DecodeResult(
-                inputPath: filePath,
-                outputPath: '',
-                success: false,
-                errorMessage: e.toString(),
-              ),
+            result = DecodeResult(
+              inputPath: path,
+              outputPath: '',
+              success: false,
+              errorMessage: e.toString(),
             );
           }
+          if (result.skipped) {
+            skippedCount++;
+          } else if (result.success) {
+            completed++;
+          } else {
+            failed++;
+          }
+          onFileComplete?.call(result);
         }
       }
 
-      // 启动并发worker
-      for (var i = 0; i < effectiveConcurrency; i++) {
-        futures.add(processOne());
-      }
+      await Future.wait(
+        List.generate(
+          effectiveConcurrency.clamp(0, paths.length),
+          (_) => worker(),
+        ),
+      );
+    }
 
-      // 等待所有worker完成
-      await Future.wait(futures);
+    () async {
+      // 先完成解密，以免移动同名音频时与解密线程争用目标文件。
+      await processBatch(
+        files,
+        (path) => decodeFile(
+          path,
+          outputDir,
+          bufferSize: effectiveBufferSize,
+          flushInterval: effectiveFlushInterval,
+        ),
+      );
+      await processBatch(playableFiles, (path) => _moveAudio(path, outputDir));
 
       // 发送最终进度
       progressController.add(
-        BatchDecodeProgress(total: total, completed: completed, failed: failed, skipped: skippedCount),
+        BatchDecodeProgress(
+          total: total,
+          completed: completed,
+          failed: failed,
+          skipped: skippedCount,
+        ),
       );
 
       await progressController.close();

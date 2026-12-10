@@ -20,6 +20,7 @@ class SettingsService {
   static const String _keyFlushInterval = 'flush_interval';
   static const String _keyInputDir = 'input_dir';
   static const String _keyOutputDir = 'output_dir';
+  static const String _keyDeleteSuccessfulNcm = 'delete_successful_ncm';
 
   /// 默认线程数（基于CPU核心数，最小1，最大16）
   /// 最大允许线程数
@@ -80,6 +81,14 @@ class SettingsService {
     final clampedInterval = interval.clamp(minFlushInterval, maxFlushInterval);
     await _prefs?.setInt(_keyFlushInterval, clampedInterval);
     debugPrint('[设置服务] 刷新间隔已设置为: 每 $clampedInterval 块');
+  }
+
+  /// 上次完成处理时的删除选项
+  bool get deleteSuccessfulNcm =>
+      _prefs?.getBool(_keyDeleteSuccessfulNcm) ?? false;
+
+  Future<void> setDeleteSuccessfulNcm(bool value) async {
+    await _prefs?.setBool(_keyDeleteSuccessfulNcm, value);
   }
 
   /// 获取上次输入目录
